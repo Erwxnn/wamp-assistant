@@ -37,7 +37,9 @@ internal sealed partial class AssistantForm
     private readonly SoftButton certificate = new SoftButton("Configurer cacert.pem");
     private readonly SoftButton sql = new SoftButton("Ajouter les pilotes SQL Server");
     private readonly SoftButton schedule = new SoftButton("Activer la veille");
+    private readonly SoftButton automatic = new SoftButton("Règles automatiques PHP");
     private readonly ProgressBar activity = new ProgressBar { Style = ProgressBarStyle.Marquee, MarqueeAnimationSpeed = 28, Size = new Size(72, 6) };
+    private readonly LinkLabel cancelResume = new LinkLabel { Text = "Annuler la reprise", AutoSize = true, LinkColor = Accent };
 
     private void BuildLayout()
     {
@@ -76,7 +78,7 @@ internal sealed partial class AssistantForm
         content.Controls.Add(aside, 1, 0);
         layout.Controls.Add(content, 0, 2);
 
-        var footer = Pair(status, activity);
+        var footer = Pair(status, Flow(cancelResume, activity));
         footer.Margin = new Padding(0, 7, 0, 0);
         status.Dock = DockStyle.Fill;
         status.TextAlign = ContentAlignment.MiddleLeft;
@@ -157,7 +159,7 @@ internal sealed partial class AssistantForm
         listArea.Controls.Add(list);
         listArea.Controls.Add(emptyPackages);
         layout.Controls.Add(listArea, 0, 2);
-        var actions = Pair(MakeLink("Catalogue officiel", () => Open(WampCatalog.Home.ToString())), install);
+        var actions = Pair(MakeLink("Catalogue officiel", () => Open(WampCatalog.Home.ToString())), Flow(automatic, install));
         actions.Margin = new Padding(0, 8, 0, 0);
         layout.Controls.Add(actions, 0, 3);
         card.Controls.Add(layout);

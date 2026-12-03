@@ -103,7 +103,7 @@ internal sealed class WampInstallation
 internal sealed class WampPackage
 {
     internal string Component, Hash;
-    internal Version Version;
+    internal Version Version, MinimumVc14, MinimumWampmanager;
     internal Uri Url;
 
     public override string ToString()
@@ -112,30 +112,71 @@ internal sealed class WampPackage
     }
 }
 
+internal sealed class CatalogDownload
+{
+    internal Uri Url;
+    internal string Hash, Title, Notes;
+}
+
 internal static class WampCatalog
 {
     internal static readonly Uri Home = new Uri("https://wampserver.aviatechno.net/");
     private const string PackagePaths =
         @"^/files/(?:(?<full>install)/wampserver(?<v>[\d.]+)_x64|(?<update>updates)/wampserver3_x64_update(?<v>[\d.]+)|(?<php>php)/wampserver3_x64_addon_php(?<v>[\d.]+)|(?<apache>apache)/wampserver3_x64_addon_apache(?<v>[\d.]+))\.exe$";
+    private static readonly Regex NoteAfterDownload = new Regex(
+        @"\G\s*<li\s+class\s*=\s*['""]note(?:scroll)?['""][^>]*>(?<note>[\s\S]*?)</li>", RegexOptions.IgnoreCase);
+
+    internal static IEnumerable<CatalogDownload> Downloads(string html)
+    {
+        foreach (Match row in Regex.Matches(html, @"<li\b[^>]*>(?<row>(?:(?!<li\b)[\s\S])*?)</li>", RegexOptions.IgnoreCase))
+        {
+            string item = row.Groups["row"].Value;
+            var link = Regex.Match(item, @"<a\b[^>]*\bhref\s*=\s*['""](?<url>[^'""]+)['""][^>]*>(?<title>[\s\S]*?)</a>", RegexOptions.IgnoreCase);
+            Uri url;
+            if (!link.Success || !Uri.TryCreate(Home, WebUtility.HtmlDecode(link.Groups["url"].Value), out url) ||
+                url.Scheme != Uri.UriSchemeHttps || url.Authority != Home.Authority || url.UserInfo.Length > 0) continue;
+            var hash = Regex.Match(item, @"SHA-256(?:\s|&nbsp;|<[^>]+>)+([0-9a-f]{64})(?![0-9a-f])", RegexOptions.IgnoreCase);
+            if (!hash.Success) continue;
+            // A vendor note belongs to the adjacent download, and must not be read across sections.
+            var note = NoteAfterDownload.Match(html, row.Index + row.Length);
+            yield return new CatalogDownload { Url = url, Hash = hash.Groups[1].Value,
+                Title = PlainText(link.Groups["title"].Value), Notes = PlainText(note.Groups["note"].Value) };
+        }
+    }
+
+    private static string PlainText(string html)
+    {
+        return WebUtility.HtmlDecode(Regex.Replace(html, @"<[^>]+>", " ")).Trim();
+    }
+
+    private static Version MentionedVersion(string text, string expression)
+    {
+        var match = Regex.Match(text, expression, RegexOptions.IgnoreCase);
+        foreach (Group group in match.Groups.Cast<Group>().Skip(1))
+        {
+            Version version;
+            if (group.Success && Version.TryParse(group.Value.TrimEnd('.'), out version)) return version;
+        }
+        return null;
+    }
 
     internal static List<WampPackage> Parse(string html)
     {
         var packages = new List<WampPackage>();
-        foreach (Match row in Regex.Matches(html, @"<li\b[^>]*>(?<row>(?:(?!<li\b)[\s\S])*?)</li>", RegexOptions.IgnoreCase))
+        foreach (var download in Downloads(html))
         {
-            string item = row.Groups["row"].Value;
-            var link = Regex.Match(item, @"<a\b[^>]*\bhref\s*=\s*['""](?<url>[^'""]+)['""]", RegexOptions.IgnoreCase);
-            Uri url;
-            if (!link.Success || !Uri.TryCreate(Home, WebUtility.HtmlDecode(link.Groups["url"].Value), out url) ||
-                url.Scheme != Uri.UriSchemeHttps || url.Authority != Home.Authority || url.UserInfo.Length > 0) continue;
-            var path = Regex.Match(url.AbsolutePath, PackagePaths, RegexOptions.IgnoreCase);
-            if (!path.Success) continue;
-            var hash = Regex.Match(item, @"SHA-256(?:\s|&nbsp;|<[^>]+>)+([0-9a-f]{64})(?![0-9a-f])", RegexOptions.IgnoreCase);
+            var path = Regex.Match(download.Url.AbsolutePath, PackagePaths, RegexOptions.IgnoreCase);
             Version version;
-            if (!hash.Success || !Version.TryParse(path.Groups["v"].Value, out version)) continue;
+            if (!path.Success || !Version.TryParse(path.Groups["v"].Value, out version)) continue;
             string component = path.Groups["full"].Success ? "Installation complète" :
                 path.Groups["update"].Success ? "Wampmanager" : path.Groups["php"].Success ? "PHP" : "Apache";
-            packages.Add(new WampPackage { Component = component, Version = version, Url = url, Hash = hash.Groups[1].Value });
+            bool addon = component == "PHP" || component == "Apache";
+            packages.Add(new WampPackage {
+                Component = component, Version = version, Url = download.Url, Hash = download.Hash,
+                MinimumVc14 = MentionedVersion(download.Notes, @"V14\s*[-–:]?\s*(14(?:\.\d+){2,3})"),
+                MinimumWampmanager = addon ? MentionedVersion(download.Notes,
+                    @"(?:Wampserver\s+([\d.]+)\s+update|(?:mise\s+à\s+jour\s+(?:de\s+)?Wampserver)\s+([\d.]+))") : null
+            });
         }
         foreach (string component in new[] { "Installation complète", "Wampmanager", "PHP", "Apache" })
             if (!packages.Any(package => package.Component == component))
@@ -210,14 +251,18 @@ internal static class WampCatalog
         }
     }
 
-    internal static int Install(WampPackage package, WampInstallation wamp)
+    internal static int Install(WampPackage package, WampInstallation wamp, VcPrerequisites prerequisites,
+        string automaticDirectory = null, Action<string> log = null)
     {
         if (package.Component != "Installation complète" && wamp == null)
             throw new InvalidOperationException("WampServer est introuvable. Actualise la détection.");
         if (package.Component == "Installation complète" && WampInstallation.Find(null) != null)
             throw new InvalidOperationException("WampServer est déjà installé. Actualise la détection.");
 
-        string folder = Path.Combine(Path.GetTempPath(), "WampAssistant-" + Guid.NewGuid().ToString("N"));
+        if (automaticDirectory != null && package.Component != "PHP")
+            throw new InvalidOperationException("Le mode automatique est réservé aux add-ons PHP.");
+        prerequisites.Ensure(package, wamp, automaticDirectory, log);
+        string folder = Path.Combine(automaticDirectory ?? Path.GetTempPath(), "WampAssistant-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
         string path = Path.Combine(folder, Path.GetFileName(package.Url.AbsolutePath));
         try
@@ -227,9 +272,22 @@ internal static class WampCatalog
             {
                 Verify(verifiedFile, package.Hash);
                 string args = wamp == null ? "" : "/DIR=\"" + wamp.Root.TrimEnd('\\') + "\"";
-                using (var installer = Process.Start(new ProcessStartInfo(path, args) { UseShellExecute = true, Verb = "runas" }))
+                var start = new ProcessStartInfo(path, args) { UseShellExecute = true, Verb = "runas" };
+                start.Arguments += " /NORESTART /RESTARTEXITCODE=3010";
+                if (automaticDirectory != null)
+                {
+                    string logPath = Path.Combine(automaticDirectory, "install-php-" + package.Version + ".log");
+                    if (File.Exists(logPath)) TrustedPaths.Verify(logPath);
+                    start.Arguments += " /SP- /VERYSILENT /SUPPRESSMSGBOXES /NOCLOSEAPPLICATIONS /NORESTARTAPPLICATIONS /LOG=\"" + logPath + "\"";
+                    start.UseShellExecute = false;
+                    start.Verb = "";
+                    start.CreateNoWindow = true;
+                }
+                using (var installer = Process.Start(start))
                 {
                     installer.WaitForExit();
+                    if (VcPrerequisites.NeedsRestart(installer.ExitCode))
+                        VcPrerequisites.DeferUntilRestart(package.ToString(), automaticDirectory, packageCompleted: true);
                     return installer.ExitCode;
                 }
             }

@@ -17,6 +17,23 @@ internal static class Program
         ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+        if (args.Length == 1 && (args[0] == "--auto-php" || args[0] == "--resume-auto-php"))
+        {
+            Environment.ExitCode = AutomaticPhp.Run(args[0] == "--resume-auto-php");
+            return;
+        }
+        if (args.Length == 1 && args[0] == "--resume-install" && !InstallContinuation.Exists()) return;
+        if (args.Length == 2 && args[0] == "--configure-auto")
+        {
+            try
+            {
+                if (!AutomaticPhp.IsAdministrator()) throw new UnauthorizedAccessException("Des droits administrateur sont nécessaires.");
+                string root = Path.GetFullPath(args[1]);
+                Application.Run(new AutomaticPhpForm(root));
+            }
+            catch (Exception error) { MessageBox.Show(error.Message, "Mises à jour PHP automatiques"); }
+            return;
+        }
         if (args.Length > 0 && args[0] == "--check")
         {
             string root = args.Length > 1 ? args[1] : null;
@@ -25,6 +42,15 @@ internal static class Program
                 var wamp = WampInstallation.Find(root);
                 if (wamp == null) return;
                 var packages = WampCatalog.Available(WampCatalog.Parse(WampCatalog.ReadPage(WampCatalog.Home)), wamp, false);
+                try
+                {
+                    var unattended = AutomaticPhp.ReadRulesFor(wamp.Root);
+                    packages.RemoveAll(package => package.Component == "PHP" && unattended.Any(rule => rule.Matches(package.Version)));
+                }
+                catch (Exception error)
+                {
+                    if (!(error is IOException) && !(error is UnauthorizedAccessException) && !(error is System.Xml.XmlException)) throw;
+                }
                 string fingerprint = String.Join("\n", packages.Select(p => p.Url.ToString()).OrderBy(url => url));
                 string state = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WampAssistant");
                 Directory.CreateDirectory(state);
@@ -54,7 +80,9 @@ internal sealed partial class AssistantForm : Form
     private string selectedRoot;
     private WampInstallation wamp;
     private List<WampPackage> catalog = new List<WampPackage>();
-    private bool inventoryReady, busy, scheduled, schedulerAvailable;
+    private VcPrerequisites prerequisites;
+    private InstallContinuation continuation;
+    private bool inventoryReady, busy, scheduled, schedulerAvailable, restarting;
 
     internal AssistantForm(string root)
     {
@@ -71,6 +99,8 @@ internal sealed partial class AssistantForm : Form
         certificate.Click += async (sender, e) => await CertificateAsync();
         sql.Click += async (sender, e) => await SqlAsync();
         schedule.Click += async (sender, e) => await ToggleScheduleAsync();
+        automatic.Click += (sender, e) => OpenAutomaticSettings();
+        cancelResume.LinkClicked += (sender, e) => CancelResume();
         Shown += async (sender, e) => {
             string notice = null;
             try
@@ -87,8 +117,10 @@ internal sealed partial class AssistantForm : Form
             }
             await RefreshAsync();
             if (notice != null) status.Text = notice;
+            if (InstallContinuation.Exists()) await ResumeAsync();
+            else AskServerRestart();
         };
-        FormClosing += (sender, e) => { if (busy) e.Cancel = true; };
+        FormClosing += (sender, e) => { if (busy && !(restarting && e.CloseReason == CloseReason.WindowsShutDown)) e.Cancel = true; };
         SetButtons();
     }
 
@@ -141,7 +173,12 @@ internal sealed partial class AssistantForm : Form
                 php.SelectedItem = wamp.Php;
                 if (php.SelectedIndex < 0 && php.Items.Count > 0) php.SelectedIndex = 0;
             }
-            try { catalog = await Task.Run(() => WampCatalog.Parse(WampCatalog.ReadPage(WampCatalog.Home))); }
+            try
+            {
+                string html = await Task.Run(() => WampCatalog.ReadPage(WampCatalog.Home));
+                catalog = WampCatalog.Parse(html);
+                prerequisites = new VcPrerequisites(html);
+            }
             catch (Exception error)
             {
                 ShowPackageState("Catalogue indisponible. Vérifie ta connexion puis clique sur Actualiser.");
@@ -164,15 +201,20 @@ internal sealed partial class AssistantForm : Form
 
     private void SetButtons()
     {
-        install.Enabled = !busy && inventoryReady && list.SelectedItem != null;
-        install.Text = inventoryReady && wamp == null ? "Installer WampServer" : "Installer le paquet";
-        certificate.Enabled = sql.Enabled = !busy && inventoryReady && wamp != null && php.SelectedItem != null;
+        install.Enabled = !busy && (continuation != null || (inventoryReady && list.SelectedItem != null));
+        install.Text = continuation != null ? "Reprendre l’installation" :
+            inventoryReady && wamp == null ? "Installer WampServer" : "Installer le paquet";
+        cancelResume.Visible = continuation != null;
+        cancelResume.Enabled = !busy;
+        certificate.Enabled = !busy && inventoryReady && wamp != null && php.SelectedItem != null;
+        sql.Enabled = certificate.Enabled && continuation == null;
         refresh.Enabled = browse.Enabled = !busy;
         php.Enabled = !busy && php.Items.Count > 0;
         branches.Enabled = !busy && wamp != null && catalog.Count > 0;
         list.Enabled = !busy;
         activity.Visible = busy;
         schedule.Enabled = !busy && schedulerAvailable && (scheduled || (inventoryReady && wamp != null));
+        automatic.Enabled = !busy && inventoryReady && wamp != null;
         schedule.Text = scheduled ? "Désactiver la veille" : "Activer la veille";
         if (schedulerAvailable) watchStatus.Text = scheduled ? "Activée · Tous les jours à midi" : "Désactivée · Vérification à midi";
     }
@@ -190,6 +232,11 @@ internal sealed partial class AssistantForm : Form
         SetButtons();
         status.Text = message;
         try { await action(); }
+        catch (RestartRequiredException error)
+        {
+            status.Text = "Installation reportée · Redémarrage Windows requis.";
+            MessageBox.Show(this, error.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
         catch (Exception error)
         {
             status.Text = "Action interrompue.";
@@ -200,23 +247,170 @@ internal sealed partial class AssistantForm : Form
 
     private async Task InstallAsync()
     {
+        if (continuation != null)
+        {
+            await ResumeAsync();
+            return;
+        }
         var package = list.SelectedItem as WampPackage;
         if (busy || package == null) return;
+        List<VcRuntime> missing;
+        try
+        {
+            missing = prerequisites.Plan(package, wamp, VcPrerequisites.InstalledVersion);
+        }
+        catch (Exception error)
+        {
+            MessageBox.Show(this, error.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
         bool addon = package.Component == "PHP" || package.Component == "Apache";
-        string target = wamp == null ? "Choisis un dossier neuf dans l’installateur. Vérifie les prérequis Visual C++ avant de continuer." :
+        string target = wamp == null ? "Choisis un dossier neuf dans l’installateur." :
             "Installation cible : " + wamp.Root;
-        string prerequisite = addon && catalog.Any(p => p.Component == "Wampmanager" && p.Version > wamp.Manager) ?
-            "\nUne mise à jour de Wampmanager est disponible. Vérifie si elle est requise pour cet add-on." : "";
+        string runtimePlan = missing.Count == 0 ? "Les prérequis Visual C++ sont présents." :
+            "Ces prérequis Visual C++ seront installés en premier :\n" + String.Join("\n", missing);
+        if (addon && package.MinimumWampmanager == null && catalog.Any(item => item.Component == "Wampmanager" && item.Version > wamp.Manager))
+            runtimePlan += "\nUne mise à jour de Wampmanager est disponible dans le catalogue.";
         if (!Confirm("Télécharger, vérifier et ouvrir l’installateur officiel de " + package + " ?\n\n" + target +
-            (addon ? "\nVérifie les prérequis dans le catalogue. L’activation se fait dans le menu WampServer." : "") + prerequisite)) return;
+            (addon ? "\nL’activation se fait dans le menu WampServer." : "") + "\n\n" + runtimePlan)) return;
 
+        await ExecuteApprovedAsync(new InstallContinuation { Component = package.Component, Version = package.Version,
+            Hash = package.Hash, Root = wamp == null ? null : wamp.Root }, package);
+    }
+
+    private async Task ResumeAsync()
+    {
+        try
+        {
+            continuation = InstallContinuation.Load();
+            SetButtons();
+            if (continuation == null) return;
+            if (!continuation.IsReady(VcPrerequisites.BootId()))
+            {
+                using (InstallContinuation.Lock())
+                {
+                    var saved = InstallContinuation.Load();
+                    if (saved == null)
+                    {
+                        continuation = null;
+                        SetButtons();
+                        return;
+                    }
+                    InstallContinuation.Arm();
+                    OfferRestart("Une installation est en attente. Elle reprendra après ta reconnexion.");
+                }
+                return;
+            }
+            if (!continuation.PackageCompleted && !continuation.IsSql && catalog.Count == 0)
+            {
+                await RefreshAsync();
+                if (catalog.Count == 0)
+                {
+                    status.Text = "Reprise en attente · Catalogue indisponible.";
+                    return;
+                }
+            }
+            var package = catalog.FirstOrDefault(continuation.Matches);
+            await ExecuteApprovedAsync(continuation, package);
+        }
+        catch (Exception error)
+        {
+            status.Text = "Reprise en attente.";
+            MessageBox.Show(this, error.Message, Text);
+        }
+    }
+
+    private void OfferRestart(string detail)
+    {
+        status.Text = "Installation en pause · Redémarrage Windows requis.";
+        if (!Confirm(detail + "\n\n" + RestartWindows.Question)) return;
+        restarting = true;
+        try { RestartWindows.Restart(); }
+        catch
+        {
+            restarting = false;
+            throw;
+        }
+    }
+
+    private void AskServerRestart()
+    {
+        try
+        {
+            if (AutomaticPhp.IsRestartPending())
+                OfferRestart("Une mise à jour automatique de PHP est en attente. Elle reprendra au démarrage du serveur.");
+        }
+        catch (Exception error) { status.Text = error.Message; }
+    }
+
+    private void CancelResume()
+    {
+        if (busy || !Confirm("Annuler la reprise de cette installation ? Les composants déjà installés seront conservés.")) return;
+        try
+        {
+            using (InstallContinuation.Lock()) InstallContinuation.Clear();
+            continuation = null;
+            SetButtons();
+            status.Text = "Reprise annulée.";
+        }
+        catch (Exception error) { MessageBox.Show(this, error.Message, Text); }
+    }
+
+    private async Task ExecuteApprovedAsync(InstallContinuation pending, WampPackage package)
+    {
         bool success = false;
-        await WorkAsync("Téléchargement, vérification et lancement de l’installateur…", async () => {
-            int code = await Task.Run(() => WampCatalog.Install(package, wamp == null ? null : WampInstallation.Find(wamp.Root)));
-            if (code != 0) throw new InvalidOperationException("L’installateur s’est terminé avec le code " + code + ".");
-            success = true;
+        await WorkAsync(pending.Boot == null ? "Vérification des prérequis et installation…" : "Reprise de l’installation…", async () => {
+            using (InstallContinuation.Lock())
+            {
+                var saved = InstallContinuation.Load();
+                if (pending.Boot == null && saved != null)
+                {
+                    continuation = saved;
+                    throw new InvalidOperationException("Reprends ou annule d’abord l’installation déjà commencée.");
+                }
+                if (pending.Boot != null && (saved == null || saved.Boot != pending.Boot || saved.Component != pending.Component ||
+                    saved.Version != pending.Version || saved.Root != pending.Root || saved.Hash != pending.Hash))
+                {
+                    continuation = saved;
+                    throw new InvalidOperationException("L’état de reprise a changé. Relance l’assistant.");
+                }
+                try
+                {
+                    if (pending.PackageCompleted)
+                    {
+                        VcPrerequisites.CheckRestart(null);
+                        var detected = pending.Root == null ? wamp ?? WampInstallation.Find(null) : WampInstallation.Find(pending.Root);
+                        if (!pending.IsInstalled(detected))
+                            throw new InvalidOperationException("Windows a redémarré, mais WampAssistant ne retrouve pas la version installée. Vérifie le dossier WampServer.");
+                    }
+                    else if (pending.IsSql)
+                    {
+                        VcPrerequisites.CheckRestart(null);
+                        await ApplyApprovedSqlAsync(pending);
+                    }
+                    else
+                    {
+                        if (package == null) throw new InvalidOperationException("Le paquet autorisé n’est plus disponible avec son empreinte d’origine. Annule la reprise pour choisir un autre paquet.");
+                        int code = await Task.Run(() => WampCatalog.Install(package, WampInstallation.Find(pending.Root), prerequisites));
+                        if (code != 0) throw new InvalidOperationException("L’installateur s’est terminé avec le code " + code + ".");
+                    }
+                    if (saved != null) InstallContinuation.Clear();
+                    continuation = null;
+                    success = true;
+                }
+                catch (RestartRequiredException restart)
+                {
+                    continuation = pending;
+                    pending.Save(restart);
+                    OfferRestart(restart.Message + "\nL’installation reprendra après ta reconnexion.");
+                }
+            }
         });
-        if (success) await RefreshAsync();
+        if (success && !pending.IsSql)
+        {
+            await RefreshAsync();
+            if (pending.Boot != null) status.Text = "Installation reprise et terminée.";
+        }
     }
 
     private async Task CertificateAsync()
@@ -248,13 +442,18 @@ internal sealed partial class AssistantForm : Form
             ? "L’assistant téléchargera Microsoft ODBC Driver 18 x64 et affichera sa licence avant de lancer l’installation."
             : odbc + " x64 est déjà disponible et sera réutilisé.";
         if (!Confirm("Télécharger et activer sqlsrv et pdo_sqlsrv " + package.Release + " pour PHP " + version + " ?\n\n" + odbcPlan)) return;
-        await WorkAsync("Téléchargement et validation des pilotes Microsoft…", async () => {
-            Func<string, bool> acceptLicense = needsOdbc ? new Func<string, bool>(license =>
-                (bool)Invoke(new Func<string, bool>(ConfirmOdbcLicense), license)) : null;
-            string activeOdbc = await Task.Run(() => SqlInstallation.Apply(wamp, version, package, acceptLicense));
-            status.Text = activeOdbc == null ? "Installation SQL Server annulée." :
-                activeOdbc + " détecté. Redémarre les services WampServer pour charger les extensions.";
-        });
+        await ExecuteApprovedAsync(new InstallContinuation { Component = "SQL Server", Version = version, Root = wamp.Root }, null);
+    }
+
+    private async Task ApplyApprovedSqlAsync(InstallContinuation pending)
+    {
+        var target = WampInstallation.Find(pending.Root);
+        var package = SqlPackage.ForPhp(pending.Version);
+        if (target == null || package == null) throw new InvalidOperationException("Installation WampServer ou pilote PHP compatible introuvable.");
+        Func<string, bool> acceptLicense = license => (bool)Invoke(new Func<string, bool>(ConfirmOdbcLicense), license);
+        string activeOdbc = await Task.Run(() => SqlInstallation.Apply(target, pending.Version, package, acceptLicense));
+        status.Text = activeOdbc == null ? "Installation SQL Server annulée." :
+            activeOdbc + " détecté. Redémarre les services WampServer pour charger les extensions.";
     }
 
     private bool ConfirmOdbcLicense(string license)
@@ -287,6 +486,21 @@ internal sealed partial class AssistantForm : Form
             scheduled = !scheduled;
             status.Text = scheduled ? "Veille quotidienne activée." : "Veille quotidienne désactivée.";
         });
+    }
+
+    private void OpenAutomaticSettings()
+    {
+        if (busy || wamp == null) return;
+        try
+        {
+            using (Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--configure-auto \"" + wamp.Root.TrimEnd('\\') + "\"") {
+                UseShellExecute = true, Verb = "runas"
+            })) { }
+        }
+        catch (System.ComponentModel.Win32Exception error)
+        {
+            status.Text = error.NativeErrorCode == 1223 ? "Ouverture des règles automatiques annulée." : error.Message;
+        }
     }
 }
 

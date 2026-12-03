@@ -95,10 +95,10 @@ internal static class SqlInstallation
         return null;
     }
 
-    internal static string Apply(WampInstallation wamp, Version php, SqlPackage package, Func<string, bool> acceptOdbcLicense)
+    internal static string Apply(WampInstallation wamp, Version php, SqlPackage package, Func<string, bool> acceptOdbcLicense, string temporaryDirectory = null)
     {
         WampOptions.VerifySqlTarget(wamp, php);
-        string folder = Path.Combine(Path.GetTempPath(), "WampAssistant-Sql-" + Guid.NewGuid().ToString("N"));
+        string folder = Path.Combine(temporaryDirectory ?? Path.GetTempPath(), "WampAssistant-Sql-" + Guid.NewGuid().ToString("N"));
         string msi = Path.Combine(folder, "msodbcsql.msi");
         Directory.CreateDirectory(folder);
         try
@@ -167,8 +167,8 @@ internal static class SqlInstallation
             using (var process = Process.Start(installer))
             {
                 process.WaitForExit();
-                if (process.ExitCode == 3010)
-                    throw new InvalidOperationException("ODBC est installé. Redémarre Windows, puis relance l’ajout des extensions PHP.");
+                if (VcPrerequisites.NeedsRestart(process.ExitCode))
+                    VcPrerequisites.DeferUntilRestart("Microsoft ODBC Driver 18", null);
                 if (process.ExitCode != 0)
                     throw new InvalidOperationException("L’installateur ODBC s’est terminé avec le code " + process.ExitCode + ".");
             }
