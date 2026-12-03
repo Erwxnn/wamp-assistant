@@ -49,45 +49,21 @@ internal static class Program
     }
 }
 
-internal sealed class AssistantForm : Form
+internal sealed partial class AssistantForm : Form
 {
-    private readonly Label summary = new Label { AutoSize = true, MaximumSize = new Size(660, 0) };
-    private readonly Label status = new Label { AutoSize = true, MaximumSize = new Size(660, 0) };
-    private readonly ListBox list = new ListBox { Dock = DockStyle.Fill, IntegralHeight = false };
-    private readonly ComboBox php = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 110 };
-    private readonly CheckBox branches = new CheckBox { Text = "Autres branches PHP", AutoSize = true };
-    private readonly Button install = new Button { Text = "Installer le paquet sélectionné", AutoSize = true };
-    private readonly Button certificate = new Button { Text = "Configurer cacert.pem", AutoSize = true };
-    private readonly Button sql = new Button { Text = "Ajouter les pilotes SQL Server", AutoSize = true };
-    private readonly Button schedule = new Button { Text = "Activer la veille quotidienne", AutoSize = true };
     private string selectedRoot;
     private WampInstallation wamp;
     private List<WampPackage> catalog = new List<WampPackage>();
-    private bool inventoryReady, busy, scheduled;
+    private bool inventoryReady, busy, scheduled, schedulerAvailable;
 
     internal AssistantForm(string root)
     {
         selectedRoot = root;
-        Text = "Assistant WampServer";
+        Text = "WampAssistant";
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(740, 460);
-        MinimumSize = new Size(720, 460);
-        Font = new Font("Segoe UI", 10);
-        BackColor = Color.FromArgb(246, 248, 250);
-
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(18), ColumnCount = 1, RowCount = 7 };
-        for (int i = 0; i < 7; i++)
-            layout.RowStyles.Add(i == 3 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
-        Controls.Add(layout);
-        layout.Controls.Add(new Label { Text = Text, AutoSize = true, Font = new Font(Font.FontFamily, 19, FontStyle.Bold) });
-        layout.Controls.Add(summary);
-        layout.Controls.Add(Row(Button("Rechercher les mises à jour", async () => await RefreshAsync()), Button("Choisir le dossier WampServer", Browse), branches));
-        layout.Controls.Add(list);
-        layout.Controls.Add(Row(install, Button("Prérequis et catalogue", () => Open(WampCatalog.Home.ToString()))));
-        layout.Controls.Add(Row(new Label { Text = "Version PHP", AutoSize = true, Margin = new Padding(3, 9, 3, 0) }, php,
-            certificate, sql, Button("Aide SQL Server", () => Open(WampOptions.DriverDocs))));
-        layout.Controls.Add(Row(schedule, status));
-
+        BuildLayout();
+        refresh.Click += async (sender, e) => await RefreshAsync();
+        browse.Click += (sender, e) => Browse();
         list.SelectedIndexChanged += (sender, e) => SetButtons();
         php.SelectedIndexChanged += (sender, e) => SetButtons();
         branches.CheckedChanged += (sender, e) => ShowPackages();
@@ -96,26 +72,24 @@ internal sealed class AssistantForm : Form
         sql.Click += async (sender, e) => await SqlAsync();
         schedule.Click += async (sender, e) => await ToggleScheduleAsync();
         Shown += async (sender, e) => {
-            try { scheduled = WatchTask.Exists(); }
-            catch { schedule.Enabled = false; }
+            string notice = null;
+            try
+            {
+                scheduled = WatchTask.Exists();
+                schedulerAvailable = true;
+                if (scheduled && WatchTask.Sync())
+                    notice = "La veille utilise maintenant une copie indépendante de l’EXE.";
+            }
+            catch (Exception error)
+            {
+                if (schedulerAvailable) notice = "La veille n’a pas pu être reconfigurée. " + error.Message;
+                else watchStatus.Text = "Planificateur Windows indisponible.";
+            }
             await RefreshAsync();
+            if (notice != null) status.Text = notice;
         };
         FormClosing += (sender, e) => { if (busy) e.Cancel = true; };
         SetButtons();
-    }
-
-    private static FlowLayoutPanel Row(params Control[] controls)
-    {
-        var row = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Fill };
-        row.Controls.AddRange(controls);
-        return row;
-    }
-
-    private static Button Button(string text, Action action)
-    {
-        var button = new Button { Text = text, AutoSize = true };
-        button.Click += (sender, e) => action();
-        return button;
     }
 
     private static void Open(string url)
@@ -149,25 +123,31 @@ internal sealed class AssistantForm : Form
             inventoryReady = false;
             list.Items.Clear();
             php.Items.Clear();
-            summary.Text = "Détection de WampServer…";
+            ShowPackageState("Recherche des versions disponibles…");
             wamp = null;
+            ShowInventory("Détection de WampServer…");
             try { wamp = WampInstallation.Find(selectedRoot); }
             catch
             {
-                summary.Text = "Choisis le dossier WampServer pour poursuivre la détection.";
+                ShowInventory("Choisis le dossier WampServer pour poursuivre.");
+                ShowPackageState("Sélectionne un dossier WampServer puis actualise le catalogue.");
                 throw;
             }
             inventoryReady = true;
-            if (wamp == null)
-                summary.Text = "Aucune installation WampServer x64 détectée. Choisis l’installation complète ou indique un dossier existant.";
-            else
+            ShowInventory();
+            if (wamp != null)
             {
-                summary.Text = wamp.Root + "  |  Wampmanager " + wamp.Manager + "  |  PHP actif " + wamp.Php + "  |  Apache actif " + wamp.Apache;
                 php.Items.AddRange(wamp.Installed("PHP").OrderByDescending(v => v).Cast<object>().ToArray());
                 php.SelectedItem = wamp.Php;
                 if (php.SelectedIndex < 0 && php.Items.Count > 0) php.SelectedIndex = 0;
             }
-            catalog = await Task.Run(() => WampCatalog.Parse(WampCatalog.ReadPage(WampCatalog.Home)));
+            try { catalog = await Task.Run(() => WampCatalog.Parse(WampCatalog.ReadPage(WampCatalog.Home))); }
+            catch (Exception error)
+            {
+                ShowPackageState("Catalogue indisponible. Vérifie ta connexion puis clique sur Actualiser.");
+                status.Text = error.Message;
+                return;
+            }
             ShowPackages();
             status.Text = list.Items.Count == 0 ? "Aucun nouveau paquet pour les branches sélectionnées." : "Catalogue actualisé.";
         });
@@ -178,15 +158,23 @@ internal sealed class AssistantForm : Form
         list.Items.Clear();
         if (!inventoryReady || catalog.Count == 0) return;
         list.Items.AddRange(WampCatalog.Available(catalog, wamp, branches.Checked).Cast<object>().ToArray());
+        ShowPackageState("Aucun nouveau paquet pour les branches sélectionnées.");
         if (list.Items.Count == 1) list.SelectedIndex = 0;
     }
 
     private void SetButtons()
     {
         install.Enabled = !busy && inventoryReady && list.SelectedItem != null;
+        install.Text = inventoryReady && wamp == null ? "Installer WampServer" : "Installer le paquet";
         certificate.Enabled = sql.Enabled = !busy && inventoryReady && wamp != null && php.SelectedItem != null;
-        schedule.Enabled = !busy && (scheduled || (inventoryReady && wamp != null));
-        schedule.Text = scheduled ? "Désactiver la veille" : "Activer la veille quotidienne";
+        refresh.Enabled = browse.Enabled = !busy;
+        php.Enabled = !busy && php.Items.Count > 0;
+        branches.Enabled = !busy && wamp != null && catalog.Count > 0;
+        list.Enabled = !busy;
+        activity.Visible = busy;
+        schedule.Enabled = !busy && schedulerAvailable && (scheduled || (inventoryReady && wamp != null));
+        schedule.Text = scheduled ? "Désactiver la veille" : "Activer la veille";
+        if (schedulerAvailable) watchStatus.Text = scheduled ? "Activée · Tous les jours à midi" : "Désactivée · Vérification à midi";
     }
 
     private bool Confirm(string text)
@@ -272,15 +260,15 @@ internal sealed class AssistantForm : Form
     private bool ConfirmOdbcLicense(string license)
     {
         using (var dialog = new Form {
-            Text = "Licence Microsoft ODBC Driver 18", ClientSize = new Size(700, 500),
+            Text = "Licence Microsoft ODBC Driver 18", ClientSize = new Size(570, 390),
             StartPosition = FormStartPosition.CenterParent, MinimizeBox = false, MaximizeBox = false,
             ShowInTaskbar = false, Font = Font
         })
         {
             var text = new RichTextBox { Dock = DockStyle.Fill, ReadOnly = true, DetectUrls = false, Rtf = license };
-            var cancel = new Button { Text = "Annuler", AutoSize = true, DialogResult = DialogResult.Cancel };
-            var accept = new Button { Text = "J’accepte et j’installe ODBC", AutoSize = true, DialogResult = DialogResult.OK };
-            var buttons = Row(accept, cancel);
+            var cancel = new SoftButton("Annuler") { DialogResult = DialogResult.Cancel };
+            var accept = new SoftButton("J’accepte et j’installe ODBC", true) { DialogResult = DialogResult.OK };
+            var buttons = Flow(accept, cancel);
             buttons.Dock = DockStyle.Bottom;
             dialog.Controls.Add(text);
             dialog.Controls.Add(buttons);
@@ -292,7 +280,7 @@ internal sealed class AssistantForm : Form
     private async Task ToggleScheduleAsync()
     {
         if (busy || !Confirm(scheduled ? "Désactiver la vérification quotidienne ?" :
-            "Activer la vérification quotidienne à midi, pendant ta session Windows ? Les installations demandent ton accord.")) return;
+            "Activer la vérification quotidienne à midi pendant ta session Windows ? La veille utilisera sa propre copie de l’assistant.")) return;
         await WorkAsync("Configuration de la veille…", async () => {
             string root = wamp == null ? null : wamp.Root;
             await Task.Run(() => WatchTask.Set(!scheduled, root));
@@ -304,7 +292,18 @@ internal sealed class AssistantForm : Form
 
 internal static class WatchTask
 {
+    private const int InteractiveToken = 3;
+    private const int Update = 4;
+    private const int CreateOrUpdate = 6;
     private static string Name { get { return "WampAssistant-" + WindowsIdentity.GetCurrent().User.Value; } }
+    private static string WatcherPath
+    {
+        get
+        {
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "WampAssistant", "Watcher", "WampAssistant.exe");
+        }
+    }
 
     private static dynamic TaskFolder()
     {
@@ -324,17 +323,54 @@ internal static class WatchTask
         }
     }
 
+    internal static bool Sync()
+    {
+        return SyncTask(TaskFolder(), Name, Application.ExecutablePath, WatcherPath);
+    }
+
+    internal static bool SyncTask(object folderObject, string name, string source, string destination)
+    {
+        dynamic folder = folderObject;
+        dynamic task = folder.GetTask(name).Definition;
+        dynamic action = task.Actions.Item(1);
+        string path = action.Path;
+        StageExecutable(source, destination);
+        if (String.Equals(path, destination, StringComparison.OrdinalIgnoreCase)) return false;
+
+        action.Path = destination;
+        folder.RegisterTaskDefinition(name, task, Update, (string)task.Principal.UserId, null, (int)task.Principal.LogonType, null);
+        return true;
+    }
+
+    internal static void StageExecutable(string source, string destination)
+    {
+        if (String.Equals(source, destination, StringComparison.OrdinalIgnoreCase)) return;
+        byte[] content = File.ReadAllBytes(source);
+        if (File.Exists(destination) && File.ReadAllBytes(destination).SequenceEqual(content)) return;
+
+        Directory.CreateDirectory(Path.GetDirectoryName(destination));
+        string temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllBytes(temporary, content);
+            if (File.Exists(destination)) File.Replace(temporary, destination, null);
+            else File.Move(temporary, destination);
+        }
+        finally { if (File.Exists(temporary)) File.Delete(temporary); }
+    }
+
     internal static void Set(bool enabled, string root)
     {
         dynamic service = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service"));
         service.Connect();
         dynamic folder = service.GetFolder("\\");
         if (!enabled) { folder.DeleteTask(Name, 0); return; }
+        StageExecutable(Application.ExecutablePath, WatcherPath);
         dynamic task = service.NewTask(0);
         string user = WindowsIdentity.GetCurrent().Name;
         task.RegistrationInfo.Description = "Vérifie le catalogue WampServer et signale les mises à jour disponibles.";
         task.Principal.UserId = user;
-        task.Principal.LogonType = 3; // TASK_LOGON_INTERACTIVE_TOKEN
+        task.Principal.LogonType = InteractiveToken;
         task.Settings.StartWhenAvailable = true;
         task.Settings.DisallowStartIfOnBatteries = false;
         task.Settings.StopIfGoingOnBatteries = false;
@@ -343,8 +379,8 @@ internal static class WatchTask
         trigger.StartBoundary = DateTime.Today.AddHours(12).ToString("yyyy-MM-dd'T'HH:mm:ss");
         trigger.DaysInterval = (short)1;
         dynamic action = task.Actions.Create(0); // TASK_ACTION_EXEC
-        action.Path = Application.ExecutablePath;
+        action.Path = WatcherPath;
         action.Arguments = "--check \"" + root.TrimEnd('\\') + "\"";
-        folder.RegisterTaskDefinition(Name, task, 6, user, null, 3, null);
+        folder.RegisterTaskDefinition(Name, task, CreateOrUpdate, user, null, InteractiveToken, null);
     }
 }

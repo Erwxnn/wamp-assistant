@@ -4,7 +4,7 @@ if (-not (Test-Path -LiteralPath $compiler)) {
     throw 'Compilateur .NET Framework 4.x introuvable.'
 }
 
-$sources = @('WampAssistant.cs', 'WampAssistant.Core.cs', 'WampAssistant.Options.cs', 'WampAssistant.Sql.cs') |
+$sources = @('WampAssistant.cs', 'WampAssistant.Layout.cs', 'WampAssistant.Core.cs', 'WampAssistant.Options.cs', 'WampAssistant.Sql.cs') |
     ForEach-Object { Join-Path $PSScriptRoot $_ }
 $output = Join-Path $PSScriptRoot 'WampAssistant.exe'
 $options = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/codepage:65001',
