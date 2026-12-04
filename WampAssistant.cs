@@ -11,12 +11,37 @@ using System.Windows.Forms;
 
 internal static class Program
 {
+    private static readonly Lazy<Icon> IconResource = new Lazy<Icon>(() => Icon.ExtractAssociatedIcon(Application.ExecutablePath));
+    internal static Icon AppIcon { get { return IconResource.Value; } }
+
     [STAThread]
     private static void Main(string[] args)
     {
         ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+        if (args.Length == 1 && args[0] == "--auto-pc-check")
+        {
+            try { Environment.ExitCode = DesktopPhp.Check(); }
+            catch (Exception error)
+            {
+                try { DesktopPhp.RecordCheck(error.Message); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                Environment.ExitCode = 1;
+            }
+            return;
+        }
+        if (args.Length == 3 && args[0] == "--auto-pc-apply")
+        {
+            try { Environment.ExitCode = DesktopPhp.Apply(args[1], args[2]); }
+            catch (Exception error)
+            {
+                Environment.ExitCode = 1;
+                UpdateDialog.Notice(null, "Mise à jour PHP interrompue", error.Message);
+            }
+            return;
+        }
         if (args.Length == 1 && (args[0] == "--auto-php" || args[0] == "--resume-auto-php"))
         {
             Environment.ExitCode = AutomaticPhp.Run(args[0] == "--resume-auto-php");
@@ -29,9 +54,9 @@ internal static class Program
             {
                 if (!AutomaticPhp.IsAdministrator()) throw new UnauthorizedAccessException("Des droits administrateur sont nécessaires.");
                 string root = Path.GetFullPath(args[1]);
-                Application.Run(new AutomaticPhpForm(root));
+                Application.Run(new AutomaticPhpForm(root, true));
             }
-            catch (Exception error) { MessageBox.Show(error.Message, "Mises à jour PHP automatiques"); }
+            catch (Exception error) { UpdateDialog.Notice(null, "Règles automatiques PHP", error.Message); }
             return;
         }
         if (args.Length > 0 && args[0] == "--check")
@@ -45,6 +70,8 @@ internal static class Program
                 try
                 {
                     var unattended = AutomaticPhp.ReadRulesFor(wamp.Root);
+                    var desktop = DesktopPhp.ReadRulesFor(wamp.Root);
+                    if (desktop != null) unattended.AddRange(desktop.Rules);
                     packages.RemoveAll(package => package.Component == "PHP" && unattended.Any(rule => rule.Matches(package.Version)));
                 }
                 catch (Exception error)
@@ -56,9 +83,7 @@ internal static class Program
                 Directory.CreateDirectory(state);
                 string last = Path.Combine(state, "last-notification.txt");
                 if (fingerprint.Length == 0 || (File.Exists(last) && File.ReadAllText(last) == fingerprint)) return;
-                var answer = MessageBox.Show(String.Join(Environment.NewLine, packages) +
-                    Environment.NewLine + Environment.NewLine + "Ouvrir l’assistant pour examiner ces mises à jour ?",
-                    "Mises à jour WampServer", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Information);
+                var answer = UpdateDialog.ShowAvailable(packages);
                 if (answer != DialogResult.Cancel) File.WriteAllText(last, fingerprint);
                 if (answer == DialogResult.Yes) Application.Run(new AssistantForm(root));
             }
@@ -88,6 +113,7 @@ internal sealed partial class AssistantForm : Form
     {
         selectedRoot = root;
         Text = "WampAssistant";
+        Icon = Program.AppIcon;
         StartPosition = FormStartPosition.CenterScreen;
         BuildLayout();
         refresh.Click += async (sender, e) => await RefreshAsync();
@@ -96,8 +122,14 @@ internal sealed partial class AssistantForm : Form
         php.SelectedIndexChanged += (sender, e) => SetButtons();
         branches.CheckedChanged += (sender, e) => ShowPackages();
         install.Click += async (sender, e) => await InstallAsync();
-        certificate.Click += async (sender, e) => await CertificateAsync();
-        sql.Click += async (sender, e) => await SqlAsync();
+        addons.Click += async (sender, e) => await OpenAddonsAsync();
+        externalTools.Click += (sender, e) => { using (var dialog = new ExternalToolsForm()) dialog.ShowDialog(this); };
+        FormClosed += (sender, e) => {
+            try { ExternalTools.StopMailpit(); }
+            catch (Exception error) { Debug.WriteLine(error); }
+            try { ExternalTools.StopMemurai(); }
+            catch (Exception error) { Debug.WriteLine(error); }
+        };
         schedule.Click += async (sender, e) => await ToggleScheduleAsync();
         automatic.Click += (sender, e) => OpenAutomaticSettings();
         cancelResume.LinkClicked += (sender, e) => CancelResume();
@@ -115,6 +147,8 @@ internal sealed partial class AssistantForm : Form
                 if (schedulerAvailable) notice = "La veille n’a pas pu être reconfigurée. " + error.Message;
                 else watchStatus.Text = "Planificateur Windows indisponible.";
             }
+            try { DesktopPhp.Sync(); }
+            catch (Exception error) { notice = "La copie du mode PC n’a pas pu être actualisée. " + error.Message; }
             await RefreshAsync();
             if (notice != null) status.Text = notice;
             if (InstallContinuation.Exists()) await ResumeAsync();
@@ -206,8 +240,7 @@ internal sealed partial class AssistantForm : Form
             inventoryReady && wamp == null ? "Installer WampServer" : "Installer le paquet";
         cancelResume.Visible = continuation != null;
         cancelResume.Enabled = !busy;
-        certificate.Enabled = !busy && inventoryReady && wamp != null && php.SelectedItem != null;
-        sql.Enabled = certificate.Enabled && continuation == null;
+        addons.Enabled = !busy && inventoryReady && wamp != null && php.SelectedItem != null;
         refresh.Enabled = browse.Enabled = !busy;
         php.Enabled = !busy && php.Items.Count > 0;
         branches.Enabled = !busy && wamp != null && catalog.Count > 0;
@@ -235,12 +268,12 @@ internal sealed partial class AssistantForm : Form
         catch (RestartRequiredException error)
         {
             status.Text = "Installation reportée · Redémarrage Windows requis.";
-            MessageBox.Show(this, error.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            UpdateDialog.Notice(this, "Redémarrage nécessaire", error.Message);
         }
         catch (Exception error)
         {
             status.Text = "Action interrompue.";
-            MessageBox.Show(this, error.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            UpdateDialog.Notice(this, "Action interrompue", error.Message);
         }
         finally { busy = false; SetButtons(); }
     }
@@ -261,7 +294,7 @@ internal sealed partial class AssistantForm : Form
         }
         catch (Exception error)
         {
-            MessageBox.Show(this, error.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            UpdateDialog.Notice(this, "Prérequis de l’installation", error.Message);
             return;
         }
         bool addon = package.Component == "PHP" || package.Component == "Apache";
@@ -271,8 +304,10 @@ internal sealed partial class AssistantForm : Form
             "Ces prérequis Visual C++ seront installés en premier :\n" + String.Join("\n", missing);
         if (addon && package.MinimumWampmanager == null && catalog.Any(item => item.Component == "Wampmanager" && item.Version > wamp.Manager))
             runtimePlan += "\nUne mise à jour de Wampmanager est disponible dans le catalogue.";
-        if (!Confirm("Télécharger, vérifier et ouvrir l’installateur officiel de " + package + " ?\n\n" + target +
-            (addon ? "\nL’activation se fait dans le menu WampServer." : "") + "\n\n" + runtimePlan)) return;
+        if (!UpdateDialog.Confirm(this, "Installer " + package,
+            "L’assistant téléchargera et vérifiera l’installateur officiel avant de l’ouvrir.\n\n" + target +
+            (addon ? "\nL’activation se fait dans le menu WampServer." : "") + "\n\n" + runtimePlan,
+            "Installer le paquet")) return;
 
         await ExecuteApprovedAsync(new InstallContinuation { Component = package.Component, Version = package.Version,
             Hash = package.Hash, Root = wamp == null ? null : wamp.Root }, package);
@@ -316,14 +351,15 @@ internal sealed partial class AssistantForm : Form
         catch (Exception error)
         {
             status.Text = "Reprise en attente.";
-            MessageBox.Show(this, error.Message, Text);
+            UpdateDialog.Notice(this, "Reprise de l’installation", error.Message);
         }
     }
 
     private void OfferRestart(string detail)
     {
         status.Text = "Installation en pause · Redémarrage Windows requis.";
-        if (!Confirm(detail + "\n\n" + RestartWindows.Question)) return;
+        if (!UpdateDialog.Confirm(this, "Redémarrage nécessaire", detail + "\n\n" + RestartWindows.Question,
+            "Redémarrer maintenant", "Plus tard")) return;
         restarting = true;
         try { RestartWindows.Restart(); }
         catch
@@ -413,6 +449,17 @@ internal sealed partial class AssistantForm : Form
         }
     }
 
+    private async Task OpenAddonsAsync()
+    {
+        if (busy || php.SelectedItem == null) return;
+        using (var form = new PhpAddonsForm(wamp, (Version)php.SelectedItem, continuation == null))
+        {
+            if (form.ShowDialog(this) != DialogResult.OK) return;
+            if (form.SpecialAction == "certificate") await CertificateAsync();
+            if (form.SpecialAction == "sql") await SqlAsync();
+        }
+    }
+
     private async Task CertificateAsync()
     {
         if (busy || php.SelectedItem == null) return;
@@ -493,14 +540,10 @@ internal sealed partial class AssistantForm : Form
         if (busy || wamp == null) return;
         try
         {
-            using (Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--configure-auto \"" + wamp.Root.TrimEnd('\\') + "\"") {
-                UseShellExecute = true, Verb = "runas"
-            })) { }
+            using (var settings = new AutomaticPhpForm(wamp.Root, false))
+                if (settings.ShowDialog(this) == DialogResult.OK) status.Text = settings.SavedMessage;
         }
-        catch (System.ComponentModel.Win32Exception error)
-        {
-            status.Text = error.NativeErrorCode == 1223 ? "Ouverture des règles automatiques annulée." : error.Message;
-        }
+        catch (Exception error) { UpdateDialog.Notice(this, "Règles automatiques PHP", error.Message); }
     }
 }
 

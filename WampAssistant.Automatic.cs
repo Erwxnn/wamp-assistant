@@ -15,6 +15,7 @@ internal sealed class PhpRule
     internal Version Branch;
     internal bool Certificate, SqlServer;
     internal PhpActivation Activation;
+    internal string[] Addons = new string[0];
 
     internal bool Matches(Version php) { return Branch.Major == php.Major && Branch.Minor == php.Minor; }
 
@@ -33,7 +34,12 @@ internal sealed class AutoPhpSettings
 
     internal static AutoPhpSettings Read(string path)
     {
-        var xml = XDocument.Load(path).Root;
+        using (var file = File.OpenRead(path)) return Read(file);
+    }
+
+    internal static AutoPhpSettings Read(Stream input)
+    {
+        var xml = XDocument.Load(input).Root;
         var settings = new AutoPhpSettings { Root = (string)xml.Attribute("root"), Hour = (int)xml.Attribute("hour") };
         foreach (var row in xml.Elements("php"))
         {
@@ -41,7 +47,8 @@ internal sealed class AutoPhpSettings
             if (!Enum.TryParse((string)row.Attribute("activation"), out activation) || !Enum.IsDefined(typeof(PhpActivation), activation))
                 throw new InvalidDataException("Mode d’activation PHP inconnu.");
             settings.Rules.Add(new PhpRule { Branch = Version.Parse((string)row.Attribute("branch")),
-                Certificate = (bool)row.Attribute("certificate"), SqlServer = (bool)row.Attribute("sql"), Activation = activation });
+                Certificate = (bool)row.Attribute("certificate"), SqlServer = (bool)row.Attribute("sql"), Activation = activation,
+                Addons = row.Elements("addon").Select(item => (string)item.Attribute("id")).Distinct().ToArray() });
         }
         settings.Validate();
         return settings;
@@ -49,11 +56,14 @@ internal sealed class AutoPhpSettings
 
     internal void Validate()
     {
-        if (Hour < 0 || Hour > 23 || String.IsNullOrWhiteSpace(Root) ||
+        if (Hour < 0 || Hour > 23 || String.IsNullOrWhiteSpace(Root) || !Path.IsPathRooted(Root) ||
             Rules.Any(rule => rule.Branch.Build != -1) ||
             Rules.GroupBy(rule => rule.Branch).Any(group => group.Count() > 1) ||
             Rules.Count(rule => rule.Activation == PhpActivation.Always) > 1)
             throw new InvalidDataException("Sélectionne une seule branche prioritaire et un horaire valide.");
+        foreach (var rule in Rules)
+            if (rule.Addons.Except(PhpAddons.Catalog.Where(item => PhpAddons.CanSelect(item, rule.Branch)).Select(item => item.Id)).Any())
+                throw new InvalidDataException("Un complément est inconnu ou indisponible pour PHP " + rule.Branch + ".");
     }
 
     internal void Save(string path)
@@ -61,7 +71,8 @@ internal sealed class AutoPhpSettings
         var xml = new XElement("automaticPhp", new XAttribute("root", Root), new XAttribute("hour", Hour),
             Rules.Select(rule => new XElement("php", new XAttribute("branch", rule.Branch),
                 new XAttribute("certificate", rule.Certificate), new XAttribute("sql", rule.SqlServer),
-                new XAttribute("activation", rule.Activation))));
+                new XAttribute("activation", rule.Activation),
+                rule.Addons.Select(addon => new XElement("addon", new XAttribute("id", addon))))));
         AutomaticPhp.WriteAtomically(path, Encoding.UTF8.GetBytes(xml.ToString()));
     }
 }
@@ -138,13 +149,7 @@ internal static class AutomaticPhp
         var wamp = WampInstallation.Read(settings.Root);
         if (wamp == null) throw new InvalidOperationException("Installation WampServer x64 introuvable.");
         CheckWamp(settings.Root, wamp);
-        if (settings.Rules.Any(rule => rule.SqlServer))
-        {
-            if (settings.Rules.Any(rule => rule.SqlServer && SqlPackage.ForPhp(rule.Branch) == null))
-                throw new InvalidOperationException("Une branche sélectionnée ne dispose pas de pilotes SQL Server compatibles.");
-            if (SqlInstallation.FindOdbc() == null)
-                throw new InvalidOperationException("Utilise d’abord le bouton SQL Server pour accepter la licence et installer ODBC. La tâche réutilisera ensuite ce pilote.");
-        }
+        CheckOdbc(settings);
         CreateHome();
         TrustedPaths.Verify(Home, true);
         using (var updateLock = OpenLock())
@@ -194,7 +199,16 @@ internal static class AutomaticPhp
         return task;
     }
 
-    private static void CreateHome()
+    internal static void CheckOdbc(AutoPhpSettings settings)
+    {
+        if (!settings.Rules.Any(rule => rule.SqlServer)) return;
+        if (settings.Rules.Any(rule => rule.SqlServer && SqlPackage.ForPhp(rule.Branch) == null))
+            throw new InvalidOperationException("Une branche sélectionnée ne dispose pas de pilotes SQL Server compatibles.");
+        if (SqlInstallation.FindOdbc() == null)
+            throw new InvalidOperationException("Utilise d’abord le bouton SQL Server pour accepter la licence et installer ODBC. La tâche réutilisera ensuite ce pilote.");
+    }
+
+    internal static void CreateHome()
     {
         if (Directory.Exists(Home)) return;
         var admin = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
@@ -240,17 +254,7 @@ internal static class AutomaticPhp
                 var wamp = WampInstallation.Read(settings.Root);
                 if (wamp == null) throw new InvalidOperationException("Installation WampServer introuvable.");
                 CheckWamp(settings.Root, wamp);
-                string html = WampCatalog.ReadPage(WampCatalog.Home);
-                var packages = WampCatalog.Parse(html);
-                var prerequisites = new VcPrerequisites(html);
-                bool successful = true;
-                foreach (var rule in settings.Rules.OrderBy(rule => rule.Activation == PhpActivation.Always))
-                {
-                    try { ApplyRule(settings.Root, rule, packages, prerequisites); }
-                    catch (RestartRequiredException) { throw; }
-                    catch (Exception error) { successful = false; Log("PHP " + rule.Branch + " : " + error.Message); }
-                }
-                return successful ? 0 : 1;
+                return ApplyRules(settings, Home, true);
             }
         }
         catch (RestartRequiredException restart)
@@ -278,6 +282,25 @@ internal static class AutomaticPhp
         }
     }
 
+    internal static int ApplyRules(AutoPhpSettings settings, string stateDirectory, bool unattended)
+    {
+        string html = WampCatalog.ReadPage(WampCatalog.Home);
+        var packages = WampCatalog.Parse(html);
+        var prerequisites = new VcPrerequisites(html);
+        bool successful = true;
+        foreach (var rule in settings.Rules.OrderBy(rule => rule.Activation == PhpActivation.Always))
+        {
+            try { ApplyRule(settings.Root, rule, packages, prerequisites, stateDirectory, unattended); }
+            catch (RestartRequiredException) { throw; }
+            catch (Exception error)
+            {
+                successful = false;
+                Log("PHP " + rule.Branch + " : " + error.Message, stateDirectory);
+            }
+        }
+        return successful ? 0 : 1;
+    }
+
     internal static Version SelectTarget(IEnumerable<Version> installed, IEnumerable<WampPackage> packages, PhpRule rule, Version pending)
     {
         var local = installed.Where(rule.Matches).OrderByDescending(v => v).FirstOrDefault();
@@ -287,21 +310,30 @@ internal static class AutomaticPhp
         return pending != null && rule.Matches(pending) && pending == local ? pending : null;
     }
 
-    private static void ApplyRule(string root, PhpRule rule, List<WampPackage> packages, VcPrerequisites prerequisites)
+    internal static Version PendingVersion(string stateDirectory, PhpRule rule)
     {
-        var wamp = WampInstallation.Read(root);
-        string marker = Path.Combine(Home, "pending-" + rule.Branch + ".txt");
-        Version pending = null;
+        string marker = Path.Combine(stateDirectory, "pending-" + rule.Branch + ".txt");
         if (File.Exists(marker))
         {
             TrustedPaths.Verify(marker);
+            Version pending;
             Version.TryParse(File.ReadAllText(marker).Trim(), out pending);
+            return pending;
         }
+        return null;
+    }
+
+    private static void ApplyRule(string root, PhpRule rule, List<WampPackage> packages, VcPrerequisites prerequisites,
+        string stateDirectory, bool unattended)
+    {
+        var wamp = WampInstallation.Read(root);
+        if (wamp == null) throw new InvalidOperationException("Installation WampServer introuvable.");
+        string marker = Path.Combine(stateDirectory, "pending-" + rule.Branch + ".txt");
         var installed = wamp.Installed("PHP").ToList();
-        var target = SelectTarget(installed, packages, rule, pending);
+        var target = SelectTarget(installed, packages, rule, PendingVersion(stateDirectory, rule));
         if (target == null)
         {
-            Log("PHP " + rule.Branch + " : aucun correctif à appliquer.");
+            Log("PHP " + rule.Branch + " : aucun correctif à appliquer.", stateDirectory);
             return;
         }
         var sql = rule.SqlServer ? SqlPackage.ForPhp(target) : null;
@@ -313,21 +345,23 @@ internal static class AutomaticPhp
         if (!installed.Contains(target))
         {
             var package = packages.First(p => p.Component == "PHP" && p.Version == target);
-            int result = WampCatalog.Install(package, wamp, prerequisites, Home, Log);
+            int result = WampCatalog.Install(package, wamp, prerequisites, stateDirectory,
+                message => Log(message, stateDirectory));
             if (result != 0) throw new InvalidOperationException("L’installateur officiel PHP s’est terminé avec le code " + result + ".");
         }
         string phpDirectory = Path.Combine(root, "bin", "php", "php" + target);
-        TrustedPaths.VerifyTree(phpDirectory);
+        if (unattended) TrustedPaths.VerifyTree(phpDirectory);
         WampOptions.VerifySqlTarget(wamp, target);
         if (rule.Certificate) WampOptions.ConfigureCertificate(wamp, target);
-        if (sql != null) SqlInstallation.Apply(wamp, target, sql, null, Home);
+        if (sql != null) SqlInstallation.Apply(wamp, target, sql, null, stateDirectory);
+        PhpAddons.Apply(wamp, target, rule.Addons);
         ApachePhpSwitch.VerifyPhp(wamp, target, rule.SqlServer);
         if (activate) ApachePhpSwitch.Activate(wamp, target);
         File.Delete(marker);
-        Log("PHP " + target + (activate ? " installé et activé." : " installé et vérifié."));
+        Log("PHP " + target + (activate ? " installé et activé." : " installé et vérifié."), stateDirectory);
     }
 
-    private static FileStream OpenLock()
+    internal static FileStream OpenLock()
     {
         string path = Path.Combine(Home, "automation.lock");
         if (File.Exists(path)) TrustedPaths.Verify(path);
@@ -336,10 +370,16 @@ internal static class AutomaticPhp
 
     private static void Log(string message)
     {
-        TrustedPaths.VerifyAncestors(Home);
-        TrustedPaths.Verify(Home, true);
-        if (File.Exists(Journal)) TrustedPaths.Verify(Journal);
-        File.AppendAllText(Journal, DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm:ss zzz") + "  " + message + Environment.NewLine);
+        Log(message, Home);
+    }
+
+    internal static void Log(string message, string directory)
+    {
+        TrustedPaths.VerifyAncestors(directory);
+        TrustedPaths.Verify(directory, true);
+        string journal = Path.Combine(directory, "mise-a-jour.log");
+        if (File.Exists(journal)) TrustedPaths.Verify(journal);
+        File.AppendAllText(journal, DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm:ss zzz") + "  " + message + Environment.NewLine);
     }
 
     internal static void WriteAtomically(string path, byte[] data)
@@ -389,7 +429,7 @@ internal static class TrustedPaths
             security.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().Any(rule =>
                 rule.AccessControlType == AccessControlType.Allow && (rule.PropagationFlags & PropagationFlags.InheritOnly) == 0 &&
                 (rule.FileSystemRights & prohibited) != 0 && !Privileged.Contains(rule.IdentityReference.Value)))
-            throw new UnauthorizedAccessException("Le mode serveur exige un dossier contrôlé par les administrateurs et SYSTEM. Vérifie les permissions de " + path);
+            throw new UnauthorizedAccessException("Le mode sans session exige des fichiers protégés par les administrateurs et SYSTEM. Utilise le mode PC pour " + path);
     }
 
     internal static void VerifyTree(string root, string allowedLinks = null)

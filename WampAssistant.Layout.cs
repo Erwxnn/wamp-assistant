@@ -33,9 +33,9 @@ internal sealed partial class AssistantForm
     private readonly CheckBox branches = new CheckBox { Text = "Afficher les autres branches PHP", AutoSize = true, ForeColor = Muted };
     private readonly SoftButton refresh = new SoftButton("Actualiser", true);
     private readonly SoftButton browse = new SoftButton("Choisir un dossier");
+    private readonly SoftButton externalTools = new SoftButton("Outils externes");
     private readonly SoftButton install = new SoftButton("Installer le paquet", true);
-    private readonly SoftButton certificate = new SoftButton("Configurer cacert.pem");
-    private readonly SoftButton sql = new SoftButton("Ajouter les pilotes SQL Server");
+    private readonly SoftButton addons = new SoftButton("Compléments PHP", true);
     private readonly SoftButton schedule = new SoftButton("Activer la veille");
     private readonly SoftButton automatic = new SoftButton("Règles automatiques PHP");
     private readonly ProgressBar activity = new ProgressBar { Style = ProgressBarStyle.Marquee, MarqueeAnimationSpeed = 28, Size = new Size(72, 6) };
@@ -108,7 +108,7 @@ internal sealed partial class AssistantForm
         location.Controls.AddRange(new Control[] { inventoryBadge, summary });
         heading.Controls.Add(location);
 
-        var header = Pair(heading, Flow(browse, refresh));
+        var header = Pair(heading, Flow(externalTools, browse, refresh));
         header.Margin = new Padding(0, 0, 0, 12);
         return header;
     }
@@ -176,12 +176,9 @@ internal sealed partial class AssistantForm
         stack.Controls.Add(phpContext);
         php.Margin = new Padding(0, 0, 0, 8);
         stack.Controls.Add(php);
-        certificate.Dock = sql.Dock = DockStyle.Top;
-        certificate.Margin = new Padding(0, 0, 0, 6);
-        sql.Margin = new Padding(0, 0, 0, 6);
-        stack.Controls.Add(certificate);
-        stack.Controls.Add(sql);
-        stack.Controls.Add(MakeLink("Aide SQL Server", () => Open(WampOptions.DriverDocs)));
+        addons.Dock = DockStyle.Top;
+        addons.Margin = new Padding(0);
+        stack.Controls.Add(addons);
         card.Controls.Add(stack);
         return card;
     }
@@ -214,7 +211,7 @@ internal sealed partial class AssistantForm
         var name = Rectangle.FromLTRB(e.Bounds.Left + space, e.Bounds.Top, e.Bounds.Right - versionWidth - space, e.Bounds.Bottom);
         var version = Rectangle.FromLTRB(name.Right, e.Bounds.Top, e.Bounds.Right - space, e.Bounds.Bottom);
         var common = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
-        TextRenderer.DrawText(e.Graphics, package.Component, e.Font, name, Ink, common | TextFormatFlags.EndEllipsis);
+        TextRenderer.DrawText(e.Graphics, package.DisplayName, e.Font, name, Ink, common | TextFormatFlags.EndEllipsis);
         TextRenderer.DrawText(e.Graphics, package.Version.ToString(), e.Font, version, selected ? Accent : Muted, common | TextFormatFlags.Right);
         using (var pen = new Pen(Line))
             e.Graphics.DrawLine(pen, e.Bounds.Left + space, e.Bounds.Bottom - 1, e.Bounds.Right - space, e.Bounds.Bottom - 1);

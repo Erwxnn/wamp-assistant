@@ -106,6 +106,8 @@ internal sealed class WampPackage
     internal Version Version, MinimumVc14, MinimumWampmanager;
     internal Uri Url;
 
+    internal string DisplayName { get { return Component == "PHP" ? "PHP " + Version.ToString(2) : Component; } }
+
     public override string ToString()
     {
         return Component + " " + Version;

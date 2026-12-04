@@ -9,7 +9,7 @@ using System.Text.RegularExpressions;
 internal static class WampOptions
 {
     internal const string DriverDocs = "https://learn.microsoft.com/sql/connect/php/download-drivers-php-sql-server";
-    private static readonly Encoding IniEncoding = Encoding.GetEncoding(28591);
+    internal static readonly Encoding IniEncoding = Encoding.GetEncoding(28591);
 
     internal static void ConfigureCertificate(WampInstallation wamp, Version version)
     {
@@ -87,7 +87,7 @@ internal static class WampOptions
         }
     }
 
-    private static string PhpRoot(WampInstallation wamp, Version version)
+    internal static string PhpRoot(WampInstallation wamp, Version version)
     {
         return Path.Combine(wamp.Root, "bin", "php", "php" + version);
     }
@@ -126,11 +126,15 @@ internal static class WampOptions
         return changes;
     }
 
-    private static void SaveChanges(WampInstallation wamp, Dictionary<string, byte[]> requested)
+    internal static void SaveChanges(WampInstallation wamp, Dictionary<string, byte[]> requested, Action verify = null)
     {
         var changes = requested.Where(entry => !File.Exists(entry.Key) ||
             !File.ReadAllBytes(entry.Key).SequenceEqual(entry.Value)).ToList();
-        if (changes.Count == 0) return;
+        if (changes.Count == 0)
+        {
+            if (verify != null) verify();
+            return;
+        }
         string backup = Path.Combine(wamp.Root, "wamp-assistant-backups", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(backup);
         var originals = new Dictionary<string, string>();
@@ -139,7 +143,8 @@ internal static class WampOptions
             if (!File.Exists(entry.Key)) continue;
             if ((File.GetAttributes(entry.Key) & FileAttributes.ReparsePoint) != 0)
                 throw new IOException("Le fichier suivant est un lien. Modification annulée. " + entry.Key);
-            string copy = Path.Combine(backup, Path.GetFileName(entry.Key));
+            string copy = Path.Combine(backup, entry.Key.Substring(wamp.Root.TrimEnd('\\', '/').Length).TrimStart('\\', '/'));
+            Directory.CreateDirectory(Path.GetDirectoryName(copy));
             File.Copy(entry.Key, copy);
             originals.Add(entry.Key, copy);
         }
@@ -152,6 +157,7 @@ internal static class WampOptions
                 Replace(entry.Key, entry.Value);
                 written.Add(entry.Key);
             }
+            if (verify != null) verify();
         }
         catch (Exception error)
         {
