@@ -4,7 +4,7 @@ Assistant Windows x64 pour installer WampServer, maintenir PHP et Apache et conf
 
 ## Distribution
 
-Distribue le fichier `WampAssistant.exe` depuis les [versions publiées](../../releases). L’application se lance seule sous Windows x64 avec .NET Framework. Une connexion Internet est nécessaire pour consulter le catalogue et télécharger les composants. Windows demande les droits administrateur pour lancer les installateurs qui en ont besoin.
+Le fichier `WampAssistant.exe` est disponible à la racine du dépôt et dans les [versions publiées](../../releases). L’application se lance seule sous Windows x64 avec .NET Framework. Une connexion Internet est nécessaire pour consulter le catalogue et télécharger les composants. Windows demande les droits administrateur pour lancer les installateurs qui en ont besoin.
 
 ## Utilisation
 
